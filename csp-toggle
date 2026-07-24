@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# csp-toggle — Toggle the Clip Studio Paint Windows VM on Terra
+#
+# Designed for Bazzite (atomic/immutable Linux).
+# All files go to user-local directories (~/.local/bin/, ~/.local/share/applications/).
+# No root or system modifications required.
+#
+# Usage:
+#   csp-toggle          # Toggle VM + launch Moonlight
+#   csp-toggle --test   # Toggle VM only (skip Moonlight launch)
+
+set -euo pipefail
+
+TERRA_HOST="helios@terra"
+VM_NAME="csp-win"
+TEST_MODE=false
+
+# Parse flags
+for arg in "$@"; do
+    case "$arg" in
+        --test) TEST_MODE=true ;;
+    esac
+done
+
+# Dependency check (minimal in test mode — no notify-send or flatpak needed)
+if [ "$TEST_MODE" = true ]; then
+    for cmd in ssh; do
+        if ! command -v "$cmd" &>/dev/null; then
+            echo "Error: '$cmd' is not installed." >&2
+            exit 1
+        fi
+    done
+else
+    for cmd in ssh notify-send flatpak; do
+        if ! command -v "$cmd" &>/dev/null; then
+            echo "Error: '$cmd' is not installed." >&2
+            exit 1
+        fi
+    done
+fi
+
+# Helper: send notification (silent in test mode)
+notify() {
+    if [ "$TEST_MODE" = false ] && command -v notify-send &>/dev/null; then
+        notify-send "$@"
+    else
+        echo "$2"
+    fi
+}
+
+# Check if SSH to Terra works
+if ! ssh -o ConnectTimeout=5 "$TERRA_HOST" true 2>/dev/null; then
+    notify --urgency=critical "CSP VM" "Cannot connect to Terra. Is it online?"
+    exit 1
+fi
+
+# Check if VM is running
+if ssh "$TERRA_HOST" "virsh list --running --name | grep -q '^${VM_NAME}$'" 2>/dev/null; then
+    # VM is running — stop it
+    notify "CSP VM" "Shutting down Clip Studio VM..."
+    ssh "$TERRA_HOST" "systemctl stop ${VM_NAME}"
+    notify "CSP VM" "VM stopped."
+    echo "VM stopped."
+else
+    # VM is stopped — start it
+    notify "CSP VM" "Starting Clip Studio VM..."
+    ssh "$TERRA_HOST" "systemctl start ${VM_NAME}"
+
+    # Wait for VM to boot
+    echo "Waiting for VM to boot..."
+    for i in $(seq 1 60); do
+        if ssh "$TERRA_HOST" "virsh list --running --name | grep -q '^${VM_NAME}$'" 2>/dev/null; then
+            sleep 15  # Extra time for Windows services to start
+            break
+        fi
+        sleep 2
+    done
+
+    echo "VM started."
+
+    if [ "$TEST_MODE" = false ]; then
+        notify "CSP VM" "VM started. Launching Moonlight..."
+        flatpak run com.moonlight_stream.Moonlight
+    else
+        echo "Test mode: skipping Moonlight launch."
+    fi
+fi
